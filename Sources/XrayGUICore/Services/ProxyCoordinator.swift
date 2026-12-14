@@ -56,11 +56,27 @@ public final class ProxyCoordinator {
                 self?.appendLog(line)
             }
         }
+        proxyManager.logCallback = { [weak self] line in
+            Task { @MainActor in
+                self?.appendLog(line)
+            }
+        }
     }
 
     // MARK: - Data Loading
 
     public func loadData() {
+        // A crashed or force-quit session leaves xray children running with our
+        // ports bound, desyncing app state from reality (the UI shows
+        // disconnected while an orphan still serves the ports). Reap them
+        // before trusting any tunnel state.
+        let configPathPrefix = store.configFileURL(for: Tunnel.primaryId)
+            .deletingLastPathComponent().path + "/xray-config-"
+        let reaped = xrayManager.terminateOrphans(configPathPrefix: configPathPrefix)
+        if reaped > 0 {
+            appendLog("[Xray] Terminated \(reaped) orphaned xray process(es) from a previous session")
+        }
+
         let data = store.load()
 
         servers = data.servers
@@ -336,14 +352,22 @@ public final class ProxyCoordinator {
 
         proxyStatus = makeProxyStatus(running: proxyStatus.running, activeServer: proxyStatus.activeServer, startedAt: proxyStatus.startedAt)
 
-        if proxyStatus.running {
-            // Apply new mode first, then disable old to minimize IP leak window
-            await proxyManager.applyProxyMode(
-                mode,
-                httpPort: settings.httpPort,
-                socksPort: settings.socksPort,
-                pacUrl: settings.pacUrl
-            )
+        switch mode {
+        case .manual:
+            // Explicit user intent: always clear the system proxy, even if it
+            // was left enabled by a previous session this process never managed.
+            await proxyManager.disableProxy(force: true)
+        case .global, .pac:
+            if proxyStatus.running {
+                await proxyManager.applyProxyMode(
+                    mode,
+                    httpPort: settings.httpPort,
+                    socksPort: settings.socksPort,
+                    pacUrl: settings.pacUrl
+                )
+            } else {
+                appendLog("[Proxy] Mode set to \(mode.displayName) — system proxy will be applied on next connect")
+            }
         }
     }
 

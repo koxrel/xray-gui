@@ -15,6 +15,11 @@ public protocol XrayManaging: AnyObject, Sendable {
     func restart(tunnelId: String, configPath: String, socksPort: Int) async throws
     func terminateAllSync()
 
+    /// Terminates stray xray processes left over from previous app sessions
+    /// (crash/force-quit) whose command line references a config file with the
+    /// given path prefix. Returns the number of processes terminated.
+    func terminateOrphans(configPathPrefix: String) -> Int
+
     func testLatency(server: ServerConfig) async -> Int
 
     func getXrayBinaryPath() -> String

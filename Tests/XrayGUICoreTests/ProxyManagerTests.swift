@@ -12,32 +12,64 @@ private extension NSLock {
 
 private final class RecordingNetworkSetupExecutor: NetworkSetupExecuting, @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var asyncCommands: [[String]] = []
-    private(set) var syncCommands: [[String]] = []
-    var listServicesOutput = """
+    private var _asyncCommands: [[String]] = []
+    private var _syncCommands: [[String]] = []
+    private var _stubbedResults: [String: NetworkSetupResult] = [:]
+    private var _listServicesOutput = """
     An asterisk (*) denotes that a network service is disabled.
     Wi-Fi
     Ethernet
     """
 
-    func run(_ args: [String]) async -> String {
-        lock.withLock {
-            asyncCommands.append(args)
-        }
-        if args == ["-listallnetworkservices"] {
-            return listServicesOutput
-        }
-        return ""
+    var asyncCommands: [[String]] { lock.withLock { _asyncCommands } }
+    var syncCommands: [[String]] { lock.withLock { _syncCommands } }
+
+    var listServicesOutput: String {
+        get { lock.withLock { _listServicesOutput } }
+        set { lock.withLock { _listServicesOutput = newValue } }
     }
 
-    func runSync(_ args: [String]) -> String {
+    /// Stub the result for a networksetup subcommand (the first argument,
+    /// e.g. "-setwebproxystate"). Unstubbed commands succeed with empty output.
+    func stubResult(for subcommand: String, _ result: NetworkSetupResult) {
+        lock.withLock { _stubbedResults[subcommand] = result }
+    }
+
+    func run(_ args: [String]) async -> NetworkSetupResult {
         lock.withLock {
-            syncCommands.append(args)
+            _asyncCommands.append(args)
+            return result(for: args)
         }
+    }
+
+    func runSync(_ args: [String]) -> NetworkSetupResult {
+        lock.withLock {
+            _syncCommands.append(args)
+            return result(for: args)
+        }
+    }
+
+    /// Must be called while holding `lock`.
+    private func result(for args: [String]) -> NetworkSetupResult {
         if args == ["-listallnetworkservices"] {
-            return listServicesOutput
+            return NetworkSetupResult(output: _listServicesOutput, errorOutput: "", exitCode: 0)
         }
-        return ""
+        if let stub = _stubbedResults[args.first ?? ""] {
+            return stub
+        }
+        return NetworkSetupResult(output: "", errorOutput: "", exitCode: 0)
+    }
+}
+
+/// Thread-safe accumulator for log lines emitted from task-group children.
+private final class LogRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _lines: [String] = []
+
+    var lines: [String] { lock.withLock { _lines } }
+
+    func append(_ line: String) {
+        lock.withLock { _lines.append(line) }
     }
 }
 
@@ -206,6 +238,7 @@ struct ProxyManagerTests {
         var applyProxyModeCalls: [(mode: ProxyMode, httpPort: Int, socksPort: Int, pacUrl: String)] = []
         var getNetworkServicesCallCount: Int = 0
         var stubbedNetworkServices: [String] = []
+        var logCallback: (@Sendable (String) -> Void)?
 
         func getNetworkServices() async -> [String] {
             getNetworkServicesCallCount += 1
@@ -217,7 +250,7 @@ struct ProxyManagerTests {
         func enablePacProxy(pacUrl: String) async {
             enablePacProxyCalls.append(pacUrl)
         }
-        func disableProxy() async {
+        func disableProxy(force: Bool) async {
             disableProxyCallCount += 1
         }
         func applyProxyMode(_ mode: ProxyMode, httpPort: Int, socksPort: Int, pacUrl: String) async {
@@ -461,5 +494,82 @@ struct ProxyManagerTests {
         manager.disableProxySync()
 
         #expect(executor.syncCommands.isEmpty)
+    }
+
+    // MARK: - Global proxy correctness & observability
+
+    @Test("enableGlobalProxy turns off a competing PAC on every service")
+    @MainActor
+    func globalProxyDisablesCompetingPac() async {
+        let executor = RecordingNetworkSetupExecutor()
+        let manager = DefaultProxyManager(executor: executor)
+
+        await manager.enableGlobalProxy(httpPort: 1087, socksPort: 1080)
+
+        let pacOffCommands = executor.asyncCommands.filter {
+            $0.first == "-setautoproxystate" && $0.last == "off"
+        }
+        #expect(pacOffCommands.map { $0[1] }.sorted() == ["Ethernet", "Wi-Fi"])
+    }
+
+    @Test("enableGlobalProxy verifies state and logs a success summary")
+    @MainActor
+    func globalProxyVerifiesAndLogsSummary() async {
+        let executor = RecordingNetworkSetupExecutor()
+        executor.stubResult(for: "-getwebproxy", NetworkSetupResult(
+            output: "Enabled: Yes\nServer: 127.0.0.1\nPort: 1087\n", errorOutput: "", exitCode: 0))
+        let manager = DefaultProxyManager(executor: executor)
+        let recorder = LogRecorder()
+        manager.logCallback = { recorder.append($0) }
+
+        await manager.enableGlobalProxy(httpPort: 1087, socksPort: 1080)
+
+        let readbacks = executor.asyncCommands.filter { $0.first == "-getwebproxy" }
+        #expect(readbacks.count == 2)
+        #expect(recorder.lines.contains { $0.contains("enabled on 2/2 service(s)") })
+    }
+
+    @Test("enableGlobalProxy logs a failure summary when no service reports enabled")
+    @MainActor
+    func globalProxyLogsFailureSummary() async {
+        let executor = RecordingNetworkSetupExecutor()
+        executor.stubResult(for: "-getwebproxy", NetworkSetupResult(
+            output: "Enabled: No\nServer: 127.0.0.1\nPort: 1087\n", errorOutput: "", exitCode: 0))
+        let manager = DefaultProxyManager(executor: executor)
+        let recorder = LogRecorder()
+        manager.logCallback = { recorder.append($0) }
+
+        await manager.enableGlobalProxy(httpPort: 1087, socksPort: 1080)
+
+        #expect(recorder.lines.contains { $0.contains("FAILED to enable global proxy") })
+    }
+
+    @Test("Failed networksetup commands are logged with stderr and exit code")
+    @MainActor
+    func failedCommandsAreLogged() async {
+        let executor = RecordingNetworkSetupExecutor()
+        executor.stubResult(for: "-setwebproxystate", NetworkSetupResult(
+            output: "", errorOutput: "requires admin privileges", exitCode: 1))
+        let manager = DefaultProxyManager(executor: executor)
+        let recorder = LogRecorder()
+        manager.logCallback = { recorder.append($0) }
+
+        await manager.enableGlobalProxy(httpPort: 1087, socksPort: 1080)
+
+        let failureLines = recorder.lines.filter { $0.contains("-setwebproxystate") && $0.contains("failed") }
+        #expect(failureLines.count == 2) // one per service
+        #expect(failureLines.allSatisfy { $0.contains("requires admin privileges") && $0.contains("exit 1") })
+    }
+
+    @Test("disableProxy(force: true) shells out even when the session never enabled the proxy")
+    @MainActor
+    func forcedDisableBypassesSessionGuard() async {
+        let executor = RecordingNetworkSetupExecutor()
+        let manager = DefaultProxyManager(executor: executor)
+
+        await manager.disableProxy(force: true)
+
+        let stateOffCommands = executor.asyncCommands.filter { $0.first == "-setwebproxystate" && $0.last == "off" }
+        #expect(stateOffCommands.count == 2)
     }
 }

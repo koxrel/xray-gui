@@ -544,14 +544,21 @@ struct ProxyControlTests {
         coordinator.loadData()
 
         try await coordinator.startProxy(server: server)
-        let applyCountBefore = p.applyProxyModeCalls.count
 
+        // Switching to Manual clears the system proxy with force so a stale
+        // proxy from a previous session is always cleaned up.
         await coordinator.setProxyMode(ProxyMode.manual)
 
         #expect(coordinator.settings.proxyMode == ProxyMode.manual)
         #expect(coordinator.proxyStatus.proxyMode == ProxyMode.manual)
+        #expect(p.disableProxyCalls.last == true)
+
+        // Switching back to Global while running applies the system proxy.
+        let applyCountBefore = p.applyProxyModeCalls.count
+        await coordinator.setProxyMode(ProxyMode.global)
+
         #expect(p.applyProxyModeCalls.count > applyCountBefore)
-        #expect(p.applyProxyModeCalls.last?.mode == ProxyMode.manual)
+        #expect(p.applyProxyModeCalls.last?.mode == ProxyMode.global)
     }
 
     @Test("setProxyMode does NOT apply when not running")
@@ -1226,5 +1233,78 @@ struct StoreDataAccessorTests {
 
         #expect(count == 1)
         #expect(coordinator.servers.count == 1)
+    }
+}
+
+// MARK: - Proxy Mode Switching
+
+@Suite("ProxyCoordinator - Proxy Mode")
+struct ProxyModeTests {
+
+    @Test("setProxyMode(.manual) forces system proxy disable even when not running")
+    @MainActor func manualModeForcesDisableWhenNotRunning() async {
+        let (coordinator, _, _, proxy) = makeCoordinator()
+        coordinator.loadData()
+        #expect(coordinator.proxyStatus.running == false)
+
+        await coordinator.setProxyMode(.manual)
+
+        #expect(proxy.disableProxyCalls == [true])
+        #expect(coordinator.settings.proxyMode == .manual)
+    }
+
+    @Test("setProxyMode(.global) when not running saves the mode without touching the system proxy")
+    @MainActor func globalModeWhenNotRunningIsDeferred() async {
+        let (coordinator, _, _, proxy) = makeCoordinator()
+        coordinator.loadData()
+
+        await coordinator.setProxyMode(.global)
+
+        #expect(proxy.applyProxyModeCalls.isEmpty)
+        #expect(proxy.enableGlobalProxyCalls.isEmpty)
+        #expect(coordinator.settings.proxyMode == .global)
+        #expect(coordinator.logs.contains { $0.contains("will be applied on next connect") })
+    }
+
+    @Test("setProxyMode(.global) while running applies the system proxy")
+    @MainActor func globalModeWhileRunningApplies() async throws {
+        // No cleanup — the temp config dir is shared by concurrently running suites.
+        ensureTempConfigDir()
+        let server = makeServer(id: "s1", isActive: true)
+        let store = MockStore(data: StoreData(servers: [server]))
+        let (coordinator, _, _, proxy) = makeCoordinator(store: store)
+        coordinator.loadData()
+        try await coordinator.startProxy()
+
+        await coordinator.setProxyMode(.global)
+
+        #expect(proxy.applyProxyModeCalls.last?.mode == .global)
+    }
+
+    @Test("loadData reaps orphaned xray processes and logs the count")
+    @MainActor func loadDataReapsOrphans() {
+        let xray = MockXrayManager()
+        xray.stubbedOrphanCount = 2
+        let (coordinator, _, _, _) = makeCoordinator(xrayManager: xray)
+
+        coordinator.loadData()
+
+        #expect(xray.terminateOrphansCalls.count == 1)
+        #expect(xray.terminateOrphansCalls.first?.hasSuffix("/xray-config-") == true)
+        #expect(coordinator.logs.contains { $0.contains("Terminated 2 orphaned xray process(es)") })
+    }
+
+    @Test("setupLogCallback routes proxy manager log lines into coordinator logs")
+    @MainActor func proxyManagerLogsAreForwarded() async {
+        let (coordinator, _, _, proxy) = makeCoordinator()
+        coordinator.setupLogCallback()
+
+        proxy.logCallback?("[Proxy] test line")
+        // The callback hops to the main actor via Task; yield until it lands.
+        for _ in 0..<20 where !coordinator.logs.contains("[Proxy] test line") {
+            await Task.yield()
+        }
+
+        #expect(coordinator.logs.contains("[Proxy] test line"))
     }
 }

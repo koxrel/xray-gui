@@ -10,7 +10,9 @@ final class MockProxyManager: @preconcurrency ProxyManaging {
 
     var enableGlobalProxyCalls: [(httpPort: Int, socksPort: Int)] = []
     var enablePacProxyCalls: [String] = []
-    var disableProxyCallCount: Int = 0
+    /// One entry per disableProxy call, recording the `force` flag.
+    var disableProxyCalls: [Bool] = []
+    var disableProxyCallCount: Int { disableProxyCalls.count }
     var disableProxySyncCallCount: Int = 0
     var applyProxyModeCalls: [(mode: ProxyMode, httpPort: Int, socksPort: Int, pacUrl: String)] = []
     var getNetworkServicesCallCount: Int = 0
@@ -20,6 +22,8 @@ final class MockProxyManager: @preconcurrency ProxyManaging {
     var stubbedNetworkServices: [String] = ["Wi-Fi", "Ethernet"]
 
     // MARK: - ProxyManaging
+
+    var logCallback: (@Sendable (String) -> Void)?
 
     func getNetworkServices() async -> [String] {
         getNetworkServicesCallCount += 1
@@ -34,8 +38,8 @@ final class MockProxyManager: @preconcurrency ProxyManaging {
         enablePacProxyCalls.append(pacUrl)
     }
 
-    func disableProxy() async {
-        disableProxyCallCount += 1
+    func disableProxy(force: Bool) async {
+        disableProxyCalls.append(force)
     }
 
     func applyProxyMode(_ mode: ProxyMode, httpPort: Int, socksPort: Int, pacUrl: String) async {

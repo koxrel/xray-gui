@@ -288,6 +288,49 @@ public final class XrayManager: XrayManaging, @unchecked Sendable {
         startDates.removeAll()
     }
 
+    public func terminateOrphans(configPathPrefix: String) -> Int {
+        guard !configPathPrefix.isEmpty else { return 0 }
+        let ownPids = Set(processes.values.map(\.processIdentifier))
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,command="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        do {
+            try ps.run()
+        } catch {
+            return 0
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        guard let output = String(data: data, encoding: .utf8) else { return 0 }
+
+        var terminated: [pid_t] = []
+        for line in output.components(separatedBy: "\n") {
+            let entry = line.trimmingCharacters(in: .whitespaces)
+            guard let separator = entry.firstIndex(of: " "),
+                  let pid = pid_t(String(entry[..<separator])) else { continue }
+            let command = entry[entry.index(after: separator)...]
+            guard command.contains(configPathPrefix),
+                  pid != selfPid,
+                  !ownPids.contains(pid) else { continue }
+            if kill(pid, SIGTERM) == 0 {
+                terminated.append(pid)
+            }
+        }
+        guard !terminated.isEmpty else { return 0 }
+
+        // Brief grace period, then SIGKILL any stragglers (kill(pid, 0) probes liveness)
+        Thread.sleep(forTimeInterval: 0.3)
+        for pid in terminated where kill(pid, 0) == 0 {
+            kill(pid, SIGKILL)
+        }
+        return terminated.count
+    }
+
     public func stopAll() async {
         for tunnelId in Array(processes.keys) {
             try? await stop(tunnelId: tunnelId)
