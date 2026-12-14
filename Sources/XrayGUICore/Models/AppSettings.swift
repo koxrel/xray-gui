@@ -129,6 +129,11 @@ public enum LogLevel: String, Codable, CaseIterable, Sendable {
     case warning
     case error
     case none
+
+    /// Whether Xray's per-connection access log should be emitted at this level.
+    public var includesAccessLog: Bool {
+        self == .debug || self == .info
+    }
 }
 
 public enum AppTheme: String, Codable, CaseIterable, Sendable {

@@ -71,6 +71,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
         nc.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowOcclusionChanged),
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: nil
+        )
+    }
+
+    @objc private func windowOcclusionChanged() {
+        // Only titled windows count: the menu bar item's own status window is
+        // always "visible" and must not keep the UI clock alive.
+        let anyVisible = NSApp.windows.contains {
+            $0.styleMask.contains(.titled) && $0.occlusionState.contains(.visible)
+        }
+        appState?.handleWindowVisibilityChanged(anyWindowVisible: anyVisible)
     }
 
     @objc private func systemWillSleep() {

@@ -10,21 +10,6 @@ struct DashboardView: View {
 
     private static let tickReason = "DashboardView.uptime"
 
-    private var uptime: String {
-        // Reading appState.uiTick here establishes an Observation dependency,
-        // so this view rebuilds once per shared tick instead of needing its
-        // own Timer.publish.
-        _ = appState.uiTick
-        guard let startedAt = appState.proxyStatus.startedAt else { return "0s" }
-        let elapsed = Int(Date().timeIntervalSince(startedAt))
-        let hours = elapsed / 3600
-        let minutes = (elapsed % 3600) / 60
-        let seconds = elapsed % 60
-        if hours > 0 { return "\(hours)h \(minutes)m" }
-        if minutes > 0 { return "\(minutes)m \(seconds)s" }
-        return "\(seconds)s"
-    }
-
     var body: some View {
         ScrollView {
             VStack(spacing: 24) {
@@ -105,7 +90,7 @@ struct DashboardView: View {
             )
 
             if appState.proxyStatus.running {
-                statusCard(title: "Uptime", value: uptime, color: .blue)
+                UptimeCard()
             }
 
             statusCard(
@@ -123,20 +108,7 @@ struct DashboardView: View {
     }
 
     private func statusCard(title: String, value: String, color: Color) -> some View {
-        VStack(spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(verbatim: value)
-                .font(.system(.body, design: .rounded, weight: .semibold))
-                .foregroundStyle(color)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .padding(.horizontal, 8)
-        .glassEffect(.regular, in: .rect(cornerRadius: 12))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title): \(value)")
+        StatusCard(title: title, value: value, color: color)
     }
 
     // MARK: - Proxy Mode
@@ -297,5 +269,54 @@ struct DashboardView: View {
         } else {
             appState.endUITicking(reason: Self.tickReason)
         }
+    }
+}
+
+// MARK: - Status Cards
+
+private struct StatusCard: View {
+    let title: String
+    let value: String
+    let color: Color
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .font(.system(.body, design: .rounded, weight: .semibold))
+                .foregroundStyle(color)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .padding(.horizontal, 8)
+        .glassEffect(.regular, in: .rect(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title): \(value)")
+    }
+}
+
+/// The only part of the dashboard that changes every second. Reading
+/// `appState.uiTick` here — rather than in `DashboardView.body` — scopes the
+/// Observation dependency to this leaf, so a tick re-evaluates one card instead
+/// of the whole dashboard and its glass effects.
+private struct UptimeCard: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        StatusCard(title: "Uptime", value: uptime, color: .blue)
+    }
+
+    private var uptime: String {
+        _ = appState.uiTick
+        guard let startedAt = appState.proxyStatus.startedAt else { return "0s" }
+        let elapsed = Int(Date().timeIntervalSince(startedAt))
+        let hours = elapsed / 3600
+        let minutes = (elapsed % 3600) / 60
+        let seconds = elapsed % 60
+        if hours > 0 { return "\(hours)h \(minutes)m" }
+        if minutes > 0 { return "\(minutes)m \(seconds)s" }
+        return "\(seconds)s"
     }
 }

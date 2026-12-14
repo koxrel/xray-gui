@@ -14,11 +14,14 @@ final class AppState {
     // Single coalesced 1Hz clock that any visible view can subscribe to. Used by
     // DashboardView (uptime display) and StatisticsView (stats refresh trigger).
     // Refcounted by `reason` — when no view is interested, the timer is fully
-    // torn down so the process can idle. Suspended while the system is asleep.
+    // torn down so the process can idle. Suspended while the system is asleep
+    // or while no app window is actually on screen (fully covered, on another
+    // Space, minimized, or the display is off).
     private(set) var uiTick: Date = Date()
     @ObservationIgnored private var uiTickInterests: Set<String> = []
     @ObservationIgnored private var uiTickTimer: DispatchSourceTimer?
     @ObservationIgnored private var systemAsleep = false
+    @ObservationIgnored private var windowsOccluded = false
 
     func beginUITicking(reason: String) {
         guard !uiTickInterests.contains(reason) else { return }
@@ -47,8 +50,22 @@ final class AppState {
         }
     }
 
+    /// Called when any app window's occlusion state changes. Views stay
+    /// "appeared" while their window is hidden behind other windows, so
+    /// `onDisappear` alone would keep the clock running for pixels nobody sees.
+    func handleWindowVisibilityChanged(anyWindowVisible: Bool) {
+        let occluded = !anyWindowVisible
+        guard occluded != windowsOccluded else { return }
+        windowsOccluded = occluded
+        refreshUITickTimer()
+        // Catch up immediately when coming back on screen.
+        if !occluded, !uiTickInterests.isEmpty {
+            uiTick = Date()
+        }
+    }
+
     private func refreshUITickTimer() {
-        let shouldTick = !uiTickInterests.isEmpty && !systemAsleep
+        let shouldTick = !uiTickInterests.isEmpty && !systemAsleep && !windowsOccluded
         if shouldTick, uiTickTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: .main)
             timer.schedule(
@@ -98,6 +115,10 @@ final class AppState {
     var logs: [String] {
         get { coordinator.logs }
         set { coordinator.logs = newValue }
+    }
+
+    var logStartIndex: Int {
+        coordinator.logStartIndex
     }
 
     var tunnelStatistics: [TunnelStatisticsSnapshot] {

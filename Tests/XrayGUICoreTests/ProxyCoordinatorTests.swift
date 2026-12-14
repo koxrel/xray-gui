@@ -766,8 +766,8 @@ struct TunnelStatisticsTests {
     private func statsAPIPort(in store: MockStore, tunnelId: String) throws -> Int {
         let data = try Data(contentsOf: store.configFileURL(for: tunnelId))
         let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        let api = parsed?["api"] as? [String: Any]
-        let listen = api?["listen"] as? String
+        let metrics = parsed?["metrics"] as? [String: Any]
+        let listen = metrics?["listen"] as? String
         let port = listen?.split(separator: ":").last.flatMap { Int($0) }
         return try #require(port)
     }
@@ -859,6 +859,60 @@ struct TunnelStatisticsTests {
         #expect(failed.downlinkBytes == 400)
         #expect(failed.uploadRateBytesPerSecond == 0)
         #expect(failed.downloadRateBytesPerSecond == 0)
+    }
+
+    @Test("a refresh in flight never resurrects stats for a tunnel stopped meanwhile")
+    @MainActor func refreshDoesNotResurrectStoppedTunnel() async throws {
+        let server = makeServer(id: "s1", isActive: true)
+        let store = MockStore(data: StoreData(servers: [server], settings: AppSettings(activeServerId: "s1")))
+        let (coordinator, _, _, _, stats) = makeCoordinatorWithStats(store: store)
+        coordinator.loadData()
+        try await coordinator.startProxy(server: server)
+
+        // The tunnel stops while its stats query is suspended.
+        stats.onQuery = { _ in try? await coordinator.stopProxy() }
+        await coordinator.refreshTunnelStatistics()
+
+        #expect(coordinator.tunnelStatistics.isEmpty)
+    }
+
+    @Test("a refresh requested while one is in flight runs once afterwards instead of being dropped")
+    @MainActor func refreshRequestedWhileBusyReruns() async throws {
+        let server = makeServer(id: "s1", isActive: true)
+        let store = MockStore(data: StoreData(servers: [server], settings: AppSettings(activeServerId: "s1")))
+        let (coordinator, _, _, _, stats) = makeCoordinatorWithStats(store: store)
+        coordinator.loadData()
+        try await coordinator.startProxy(server: server)
+
+        var reentered = false
+        stats.onQuery = { _ in
+            guard !reentered else { return }
+            reentered = true
+            // Three overlapping requests must collapse into a single extra pass.
+            await coordinator.refreshTunnelStatistics()
+            await coordinator.refreshTunnelStatistics()
+            await coordinator.refreshTunnelStatistics()
+        }
+        await coordinator.refreshTunnelStatistics()
+
+        #expect(stats.queryCalls.count == 2)
+        #expect(coordinator.tunnelStatistics.first?.isAvailable == true)
+    }
+
+    @Test("a cancelled stats query publishes nothing and logs no failure")
+    @MainActor func cancelledQueryIsNotAFailure() async throws {
+        let server = makeServer(id: "s1", isActive: true)
+        let store = MockStore(data: StoreData(servers: [server], settings: AppSettings(activeServerId: "s1")))
+        let (coordinator, s, _, _, stats) = makeCoordinatorWithStats(store: store)
+        coordinator.loadData()
+        try await coordinator.startProxy(server: server)
+        let apiPort = try statsAPIPort(in: s, tunnelId: Tunnel.primaryId)
+
+        stats.errorsByPort[apiPort] = CancellationError()
+        await coordinator.refreshTunnelStatistics()
+
+        #expect(coordinator.tunnelStatistics.isEmpty)
+        #expect(!coordinator.logs.contains { $0.contains("[Stats]") })
     }
 }
 
@@ -1086,6 +1140,63 @@ struct LogTests {
         coordinator.clearLogs()
 
         #expect(coordinator.logs.isEmpty)
+    }
+
+    @Test("logStartIndex gives every line a stable id across trims and clears")
+    @MainActor func logStartIndexTracksEvictions() {
+        let (coordinator, _, _, _) = makeCoordinator()
+        #expect(coordinator.logStartIndex == 0)
+
+        for i in 0..<1005 {
+            coordinator.appendLog("Log \(i)")
+        }
+        // "Log 5" is now at offset 0, and must keep id 5.
+        #expect(coordinator.logStartIndex == 5)
+
+        coordinator.clearLogs()
+        #expect(coordinator.logStartIndex == 1005)
+
+        coordinator.appendLog("after clear")
+        // Ids are never reused: the new line gets 1005, not 0.
+        #expect(coordinator.logStartIndex + coordinator.logs.count - 1 == 1005)
+    }
+
+    @Test("appendLogs appends a batch in order and trims once")
+    @MainActor func appendLogsBatch() {
+        let (coordinator, _, _, _) = makeCoordinator()
+
+        coordinator.appendLogs((0..<1003).map { "Log \($0)" })
+        coordinator.appendLogs([])
+
+        #expect(coordinator.logs.count == 1000)
+        #expect(coordinator.logs.first == "Log 3")
+        #expect(coordinator.logs.last == "Log 1002")
+        #expect(coordinator.logStartIndex == 3)
+    }
+
+    @Test("a burst of callback lines from both sources is delivered complete and in order")
+    @MainActor func logCallbackBurstIsBatched() async {
+        let (coordinator, _, xray, proxy) = makeCoordinator()
+        coordinator.setupLogCallback()
+
+        for i in 0..<50 {
+            xray.logCallback?("x\(i)")
+            proxy.logCallback?("p\(i)")
+        }
+        for _ in 0..<50 where coordinator.logs.count < 100 {
+            await Task.yield()
+        }
+
+        #expect(coordinator.logs.count == 100)
+        #expect(coordinator.logs.filter { $0.hasPrefix("x") } == (0..<50).map { "x\($0)" })
+        #expect(coordinator.logs.filter { $0.hasPrefix("p") } == (0..<50).map { "p\($0)" })
+
+        // The batcher must re-arm after a drain: a later line still arrives.
+        proxy.logCallback?("late")
+        for _ in 0..<50 where coordinator.logs.last != "late" {
+            await Task.yield()
+        }
+        #expect(coordinator.logs.last == "late")
     }
 }
 

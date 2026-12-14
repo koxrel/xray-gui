@@ -85,10 +85,19 @@ public enum ConfigGenerator {
         ]
 
         if let statsAPIPort {
-            config["api"] = [
-                "tag": "api",
-                "listen": "127.0.0.1:\(statsAPIPort)",
-                "services": ["StatsService"]
+            // Expose counters over Xray's built-in metrics HTTP listener
+            // (expvar at /debug/vars) instead of the gRPC API, so the app can
+            // poll with a cheap loopback GET rather than spawning `xray api`.
+            //
+            // Accepted risk: this listener is unauthenticated plain HTTP and
+            // also serves Go's /debug/pprof handlers. It is bound to loopback on
+            // a port randomised per launch (see ProxyCoordinator), but unlike
+            // the old gRPC API it is reachable by a local web page that scans
+            // ports. Xray cannot serve metrics on a Unix socket (tested on
+            // 26.3.27), which would otherwise be the fix.
+            config["metrics"] = [
+                "tag": "metrics",
+                "listen": "127.0.0.1:\(statsAPIPort)"
             ] as [String: Any]
             config["stats"] = [:] as [String: Any]
             config["policy"] = [
@@ -100,9 +109,17 @@ public enum ConfigGenerator {
         }
 
         // Log
-        config["log"] = [
+        var log: [String: Any] = [
             "loglevel": settings.logLevel.rawValue
-        ] as [String: Any]
+        ]
+        // Xray's access log is independent of `loglevel`: left at its default it
+        // prints one line per proxied connection even at "warning", and every
+        // line wakes this app to parse and store it. Only keep it when the user
+        // has asked for verbose logging.
+        if !settings.logLevel.includesAccessLog {
+            log["access"] = "none"
+        }
+        config["log"] = log
 
         // Routing
         let rules = buildRoutingRules(settings: settings)

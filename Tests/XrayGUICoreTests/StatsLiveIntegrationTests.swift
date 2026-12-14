@@ -3,14 +3,16 @@ import Foundation
 @testable import XrayGUICore
 
 /// Live, end-to-end coverage of the statistics pipeline using the REAL
-/// XrayManager + XrayStatsClient against a REAL spawned xray process.
+/// XrayManager + XrayStatsClient against a REAL spawned xray process,
+/// reading counters from its metrics HTTP listener.
 ///
-/// This reproduces the runtime scenario that broke in the app: querying stats
-/// from a process that also owns the long-lived xray child, while inbound
-/// counters are still zero. With zero traffic, xray's protobuf-JSON stats omit
-/// the `value` field, which previously failed the whole parse and surfaced as
-/// "Stats unavailable". The test runs on throwaway ports so it never collides
-/// with a running app instance, and skips cleanly when no xray binary exists.
+/// This covers the runtime scenario that once broke in the app: querying stats
+/// from the process that also owns the long-lived xray child, while inbound
+/// counters are still zero — an idle tunnel must read as "available, 0 bytes",
+/// never "Stats unavailable". It also proves the generated config really makes
+/// xray serve the counters the client parses. The test runs on throwaway ports
+/// so it never collides with a running app instance, and skips cleanly when no
+/// xray binary exists.
 @Suite("Stats Live Integration", .serialized)
 struct StatsLiveIntegrationTests {
 
@@ -49,11 +51,11 @@ struct StatsLiveIntegrationTests {
         try await xray.start(tunnelId: tunnelId, configPath: configURL.path, socksPort: socksPort)
         defer { Task { try? await xray.stop(tunnelId: tunnelId) } }
 
-        // Idle inbounds: counters are zero, so xray omits their `value` fields.
-        // The query must still succeed (regression for the omitted-value parse bug).
-        let client = XrayStatsClient(binaryPath: binaryPath)
+        // Idle inbounds: counters are zero. The query must still succeed
+        // against the real metrics listener.
+        let client = XrayStatsClient()
         let stats = try await client.queryStats(apiPort: apiPort)
-        #expect(stats.uplinkBytes >= 0)
-        #expect(stats.downlinkBytes >= 0)
+        #expect(stats.uplinkBytes == 0)
+        #expect(stats.downlinkBytes == 0)
     }
 }
