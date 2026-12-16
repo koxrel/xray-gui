@@ -26,6 +26,11 @@ public final class ProxyCoordinator {
     public var tunnels: [Tunnel] = []
     public var tunnelStatistics: [TunnelStatisticsSnapshot] = []
     public var logs: [String] = []
+    /// Number of lines ever evicted from the front of `logs` (trimmed or
+    /// cleared). `logStartIndex + offset` is therefore a stable, never-reused
+    /// identity for the line at `offset`, which lets the Logs view diff rows
+    /// incrementally instead of rebuilding every row on each new line.
+    public private(set) var logStartIndex = 0
     public var isLoading = false
 
     // MARK: - Services
@@ -35,8 +40,14 @@ public final class ProxyCoordinator {
     private let statsClient: any TunnelStatsQuerying
 
     private let logBufferMax = 1000
-    private let statsAPIBasePort = 10085
+    /// Randomised per launch. The stats listener is unauthenticated plain HTTP
+    /// on loopback (and also serves Go's pprof handlers), so a fixed, guessable
+    /// port would let any local web page poke it blindly.
+    private let statsAPIBasePort = Int.random(in: 20000..<60000)
     private var tunnelStatsAPIPorts: [String: Int] = [:]
+    @ObservationIgnored private var isRefreshingStatistics = false
+    @ObservationIgnored private var statisticsRefreshPending = false
+    @ObservationIgnored private let logBatcher = LogBatcher()
 
     public init(
         store: any Storing,
@@ -47,20 +58,41 @@ public final class ProxyCoordinator {
         self.store = store
         self.xrayManager = xrayManager
         self.proxyManager = proxyManager
-        self.statsClient = statsClient ?? XrayStatsClient(binaryPath: xrayManager.getXrayBinaryPath())
+        self.statsClient = statsClient ?? XrayStatsClient()
     }
 
     public func setupLogCallback() {
-        xrayManager.logCallback = { [weak self] line in
+        // Both sources funnel through one batcher: lines that arrive while a
+        // main-actor hop is already pending ride along with it, so a burst of N
+        // lines costs one wakeup and one observable mutation instead of N.
+        let batcher = logBatcher
+        let deliver: @Sendable (String) -> Void = { [weak self] line in
+            guard batcher.enqueue(line) else { return }
             Task { @MainActor in
-                self?.appendLog(line)
+                // Drain unconditionally (not inside the optional chain) so the
+                // batcher re-arms even if the coordinator is gone.
+                let lines = batcher.drain()
+                self?.appendLogs(lines)
             }
         }
+        xrayManager.logCallback = deliver
+        proxyManager.logCallback = deliver
     }
 
     // MARK: - Data Loading
 
     public func loadData() {
+        // A crashed or force-quit session leaves xray children running with our
+        // ports bound, desyncing app state from reality (the UI shows
+        // disconnected while an orphan still serves the ports). Reap them
+        // before trusting any tunnel state.
+        let configPathPrefix = store.configFileURL(for: Tunnel.primaryId)
+            .deletingLastPathComponent().path + "/xray-config-"
+        let reaped = xrayManager.terminateOrphans(configPathPrefix: configPathPrefix)
+        if reaped > 0 {
+            appendLog("[Xray] Terminated \(reaped) orphaned xray process(es) from a previous session")
+        }
+
         let data = store.load()
 
         servers = data.servers
@@ -336,14 +368,22 @@ public final class ProxyCoordinator {
 
         proxyStatus = makeProxyStatus(running: proxyStatus.running, activeServer: proxyStatus.activeServer, startedAt: proxyStatus.startedAt)
 
-        if proxyStatus.running {
-            // Apply new mode first, then disable old to minimize IP leak window
-            await proxyManager.applyProxyMode(
-                mode,
-                httpPort: settings.httpPort,
-                socksPort: settings.socksPort,
-                pacUrl: settings.pacUrl
-            )
+        switch mode {
+        case .manual:
+            // Explicit user intent: always clear the system proxy, even if it
+            // was left enabled by a previous session this process never managed.
+            await proxyManager.disableProxy(force: true)
+        case .global, .pac:
+            if proxyStatus.running {
+                await proxyManager.applyProxyMode(
+                    mode,
+                    httpPort: settings.httpPort,
+                    socksPort: settings.socksPort,
+                    pacUrl: settings.pacUrl
+                )
+            } else {
+                appendLog("[Proxy] Mode set to \(mode.displayName) — system proxy will be applied on next connect")
+            }
         }
     }
 
@@ -403,13 +443,25 @@ public final class ProxyCoordinator {
     // MARK: - Logs
 
     public func appendLog(_ message: String) {
-        logs.append(message)
-        if logs.count > logBufferMax {
-            logs.removeFirst(logs.count - logBufferMax)
+        appendLogs([message])
+    }
+
+    public func appendLogs(_ messages: [String]) {
+        // Lines already staged by the batcher were emitted earlier than anything
+        // being appended now, so flush them first to keep the log chronological.
+        let staged = logBatcher.drain()
+        guard !staged.isEmpty || !messages.isEmpty else { return }
+        logs.append(contentsOf: staged)
+        logs.append(contentsOf: messages)
+        let overflow = logs.count - logBufferMax
+        if overflow > 0 {
+            logs.removeFirst(overflow)
+            logStartIndex += overflow
         }
     }
 
     public func clearLogs() {
+        logStartIndex += logs.count
         logs.removeAll()
     }
 
@@ -616,9 +668,34 @@ public final class ProxyCoordinator {
     }
 
     public func refreshTunnelStatistics(now: Date = Date()) async {
+        // Coalesce: the UI asks for a refresh every tick, and a refresh suspends
+        // while querying. Overlapping refreshes would pile up behind a slow
+        // tunnel and overwrite each other out of order. A request that arrives
+        // mid-refresh is not dropped, though — it may reflect a tunnel-set change
+        // the in-flight pass predates — so exactly one more pass runs afterwards.
+        // Every query is bounded by the stats client's request timeout, so the
+        // flag cannot stay set indefinitely.
+        guard !isRefreshingStatistics else {
+            statisticsRefreshPending = true
+            return
+        }
+        isRefreshingStatistics = true
+        defer { isRefreshingStatistics = false }
+
+        var passTime = now
+        repeat {
+            statisticsRefreshPending = false
+            await performStatisticsRefresh(now: passTime)
+            passTime = Date()
+        } while statisticsRefreshPending
+    }
+
+    private func performStatisticsRefresh(now: Date) async {
         let activeTunnels = tunnels.filter(\.running)
         guard !activeTunnels.isEmpty else {
-            tunnelStatistics.removeAll()
+            if !tunnelStatistics.isEmpty {
+                tunnelStatistics.removeAll()
+            }
             return
         }
 
@@ -626,15 +703,13 @@ public final class ProxyCoordinator {
         let apiPorts = Dictionary(uniqueKeysWithValues: activeTunnels.map { ($0.id, statsAPIPort(for: $0.id)) })
 
         // Query each tunnel with a direct `await` rather than a `withTaskGroup`
-        // fan-out. The query bridges a `Process` exit through a continuation that
-        // resumes from Foundation's terminationHandler queue (an external thread);
-        // when that child task lives inside a task group, the group's result
-        // collection deterministically dropped the child's value in optimized
-        // builds — every query succeeded (real bytes returned) yet the group
-        // yielded nothing, surfacing as a permanent "Stats unavailable". Awaiting
-        // directly resumes THIS task with the value, with no group offer/collect
-        // step to lose it. Tunnels are few and refresh is 1 Hz, so the sequential
-        // latency (~tens of ms per tunnel) is irrelevant.
+        // fan-out. An earlier fan-out, whose child tasks were resumed by a
+        // continuation from an external thread, deterministically dropped the
+        // children's values in optimized builds — every query succeeded yet the
+        // group yielded nothing, surfacing as a permanent "Stats unavailable".
+        // Awaiting directly resumes THIS task with the value, with no group
+        // offer/collect step to lose it. Tunnels are few and each query is a
+        // sub-millisecond loopback GET, so sequential latency is irrelevant.
         var newSnapshots: [TunnelStatisticsSnapshot] = []
         newSnapshots.reserveCapacity(activeTunnels.count)
         for tunnel in activeTunnels {
@@ -646,6 +721,11 @@ public final class ProxyCoordinator {
             do {
                 let traffic = try await statsClient.queryStats(apiPort: apiPort)
                 newSnapshots.append(makeStatisticsSnapshot(for: tunnel, traffic: traffic, previous: previous, now: now))
+            } catch is CancellationError {
+                // The requesting view went away mid-query. That says nothing
+                // about the tunnel, so publish nothing rather than flashing
+                // "Stats unavailable" and logging a bogus failure.
+                return
             } catch {
                 // Log the real reason once per failure episode (when a tunnel
                 // transitions into the unavailable state) so a persistent stats
@@ -655,6 +735,14 @@ public final class ProxyCoordinator {
                 }
                 newSnapshots.append(makeUnavailableStatisticsSnapshot(for: tunnel, previous: previous))
             }
+        }
+
+        // Tunnels may have been paused, removed or restarted while the queries
+        // above were suspended. Never resurrect a snapshot for a tunnel that is
+        // no longer running.
+        let stillRunning = Set(tunnels.lazy.filter(\.running).map(\.id))
+        if stillRunning.count != activeTunnels.count || !activeTunnels.allSatisfy({ stillRunning.contains($0.id) }) {
+            newSnapshots.removeAll { !stillRunning.contains($0.id) }
         }
 
         // Skip the @Observable publish when no visible field changed — avoids
@@ -807,5 +895,36 @@ public final class ProxyCoordinator {
         let seconds = Double(components.seconds) * 1_000
         let attoseconds = Double(components.attoseconds) / 1_000_000_000_000_000
         return max(0, Int((seconds + attoseconds).rounded()))
+    }
+}
+
+/// Thread-safe staging buffer for log lines produced off the main actor.
+/// `enqueue` reports whether the caller must schedule a drain; while one is
+/// already pending, further lines simply accumulate for it.
+private final class LogBatcher: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [String] = []
+    private var drainScheduled = false
+
+    /// Returns `true` when no drain is pending and the caller should schedule one.
+    func enqueue(_ line: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        // Bounded: if the main actor is stalled while xray logs heavily, keep
+        // only the newest lines (the visible buffer holds 1000 anyway).
+        if pending.count >= 2000 {
+            pending.removeFirst(pending.count - 1000)
+        }
+        pending.append(line)
+        if drainScheduled { return false }
+        drainScheduled = true
+        return true
+    }
+
+    func drain() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        drainScheduled = false
+        let lines = pending
+        pending.removeAll(keepingCapacity: true)
+        return lines
     }
 }

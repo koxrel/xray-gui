@@ -208,6 +208,20 @@ struct ConfigGeneratorTests {
         #expect(log?["loglevel"] as? String == "debug")
     }
 
+    @Test("Access log is disabled unless the log level is info or debug",
+          arguments: [
+            (LogLevel.debug, true), (.info, true),
+            (.warning, false), (.error, false), (.none, false)
+          ])
+    func accessLogFollowsLogLevel(level: LogLevel, accessLogEnabled: Bool) {
+        let config = ConfigGenerator.generateXrayConfig(
+            server: makeServer(),
+            settings: makeSettings(logLevel: level)
+        )
+        let log = config["log"] as? [String: Any]
+        #expect((log?["access"] as? String) == (accessLogEnabled ? nil : "none"))
+    }
+
     // MARK: - DNS
 
     @Test("DNS servers are included when non-empty")
@@ -319,6 +333,7 @@ struct ConfigGeneratorTests {
         )
 
         #expect(config["api"] == nil)
+        #expect(config["metrics"] == nil)
         #expect(config["stats"] == nil)
         #expect(config["policy"] == nil)
     }
@@ -331,11 +346,10 @@ struct ConfigGeneratorTests {
             statsAPIPort: 10085
         )
 
-        let api = config["api"] as? [String: Any]
-        #expect(api?["tag"] as? String == "api")
-        #expect(api?["listen"] as? String == "127.0.0.1:10085")
-        let services = api?["services"] as? [String]
-        #expect(services?.contains("StatsService") == true)
+        // Counters are served by the metrics HTTP listener, not the gRPC API.
+        #expect(config["api"] == nil)
+        let metrics = config["metrics"] as? [String: Any]
+        #expect(metrics?["listen"] as? String == "127.0.0.1:10085")
 
         let stats = config["stats"] as? [String: Any]
         #expect(stats?.isEmpty == true)

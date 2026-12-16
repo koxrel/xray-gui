@@ -5,101 +5,80 @@ import Testing
 @Suite("XrayStatsClient Tests")
 struct XrayStatsClientTests {
 
-    @Test("parseStatsQueryResponse sums HTTP and SOCKS inbound traffic counters")
-    func parseSumsInboundTraffic() throws {
-        let json = """
-        {
-          "stat": [
-            {
-              "name": "inbound>>>http-in>>>traffic>>>uplink",
-              "value": "128"
-            },
-            {
-              "name": "inbound>>>http-in>>>traffic>>>downlink",
-              "value": "512"
-            },
-            {
-              "name": "inbound>>>socks-in>>>traffic>>>uplink",
-              "value": "256"
-            },
-            {
-              "name": "inbound>>>socks-in>>>traffic>>>downlink",
-              "value": "1024"
-            }
-          ]
-        }
-        """
+    private func parse(_ json: String) throws -> TunnelTrafficStats {
+        try XrayStatsClient.parseMetricsResponse(Data(json.utf8))
+    }
 
-        let stats = try XrayStatsClient.parseStatsQueryResponse(json)
+    @Test("parseMetricsResponse sums HTTP and SOCKS inbound traffic counters")
+    func parseSumsInboundTraffic() throws {
+        let stats = try parse("""
+        {
+          "stats": {
+            "inbound": {
+              "http-in": { "uplink": 128, "downlink": 512 },
+              "socks-in": { "uplink": 256, "downlink": 1024 }
+            },
+            "outbound": {},
+            "user": {}
+          }
+        }
+        """)
 
         #expect(stats.uplinkBytes == 384)
         #expect(stats.downlinkBytes == 1536)
     }
 
-    @Test("parseStatsQueryResponse treats missing counters as zero")
-    func parseMissingCountersAsZero() throws {
-        let json = """
+    /// Exact shape captured from a live Xray 26.3.27 metrics listener, including
+    /// the unrelated expvar keys that must be ignored.
+    @Test("parseMetricsResponse ignores unrelated expvar keys and other inbounds")
+    func parseIgnoresUnrelatedKeys() throws {
+        let stats = try parse("""
         {
-          "stat": [
-            {
-              "name": "inbound>>>http-in>>>traffic>>>uplink",
-              "value": "64"
-            }
-          ]
+          "cmdline": ["xray", "run", "-c", "cfg.json"],
+          "memstats": { "Alloc": 123456, "PauseNs": [0, 1, 2] },
+          "observatory": {},
+          "stats": {
+            "inbound": {
+              "socks-in": { "downlink": 1632, "uplink": 276 },
+              "other-in": { "downlink": 999, "uplink": 999 }
+            },
+            "outbound": {},
+            "user": {}
+          }
         }
-        """
+        """)
 
-        let stats = try XrayStatsClient.parseStatsQueryResponse(json)
-
-        #expect(stats.uplinkBytes == 64)
-        #expect(stats.downlinkBytes == 0)
+        #expect(stats.uplinkBytes == 276)
+        #expect(stats.downlinkBytes == 1632)
     }
 
-    @Test("parseStatsQueryResponse throws for malformed JSON")
+    @Test("parseMetricsResponse treats missing inbounds and counters as zero")
+    func parseMissingCountersAsZero() throws {
+        let partial = try parse(#"{"stats": {"inbound": {"http-in": {"uplink": 64}}}}"#)
+        #expect(partial.uplinkBytes == 64)
+        #expect(partial.downlinkBytes == 0)
+
+        // A tunnel that has seen no traffic may not have registered counters yet;
+        // that is "0 bytes", not an error.
+        for json in [#"{"stats": {"inbound": {}}}"#, #"{"stats": {}}"#, "{}"] {
+            let empty = try parse(json)
+            #expect(empty.uplinkBytes == 0)
+            #expect(empty.downlinkBytes == 0)
+        }
+    }
+
+    @Test("parseMetricsResponse throws for malformed JSON")
     func parseInvalidJsonThrows() {
         #expect(throws: XrayStatsError.self) {
-            try XrayStatsClient.parseStatsQueryResponse("not-json")
+            try XrayStatsClient.parseMetricsResponse(Data("not-json".utf8))
         }
     }
 
-    /// Regression: Xray serializes stats as protobuf JSON, which OMITS the
-    /// `value` field entirely for zero-valued counters. A single idle counter
-    /// (no `value` key) must be treated as 0, not fail the whole response —
-    /// otherwise every tunnel reads as "Stats unavailable". This is the exact
-    /// shape captured from a live `xray api statsquery` with idle inbounds.
-    @Test("parseStatsQueryResponse treats omitted value field as zero")
-    func parseOmittedValueFieldAsZero() throws {
-        let json = """
-        {
-          "stat": [
-            { "name": "inbound>>>http-in>>>traffic>>>uplink", "value": 277 },
-            { "name": "inbound>>>http-in>>>traffic>>>downlink" },
-            { "name": "inbound>>>socks-in>>>traffic>>>uplink" },
-            { "name": "inbound>>>socks-in>>>traffic>>>downlink" }
-          ]
+    @Test("queryStats fails fast with XrayStatsError when nothing is listening")
+    func queryUnreachablePortThrows() async {
+        // Port 1 on loopback: connection refused immediately, no timeout wait.
+        await #expect(throws: XrayStatsError.self) {
+            _ = try await XrayStatsClient().queryStats(apiPort: 1)
         }
-        """
-
-        let stats = try XrayStatsClient.parseStatsQueryResponse(json)
-
-        #expect(stats.uplinkBytes == 277)
-        #expect(stats.downlinkBytes == 0)
-    }
-
-    @Test("parseStatsQueryResponse accepts numeric (non-string) values")
-    func parseNumericValues() throws {
-        let json = """
-        {
-          "stat": [
-            { "name": "inbound>>>http-in>>>traffic>>>uplink", "value": 1000 },
-            { "name": "inbound>>>socks-in>>>traffic>>>downlink", "value": 2000 }
-          ]
-        }
-        """
-
-        let stats = try XrayStatsClient.parseStatsQueryResponse(json)
-
-        #expect(stats.uplinkBytes == 1000)
-        #expect(stats.downlinkBytes == 2000)
     }
 }

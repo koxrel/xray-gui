@@ -2,7 +2,9 @@ import SwiftUI
 import XrayGUICore
 
 private struct LogEntry: Identifiable {
-    let id = UUID()
+    /// Stable position-in-history id (see `ProxyCoordinator.logStartIndex`), so
+    /// appending a line inserts one row instead of re-identifying all of them.
+    let id: Int
     let text: String
 }
 
@@ -27,11 +29,13 @@ struct LogsView: View {
                     .padding(8)
                 }
                 .onAppear { scrollProxy = proxy }
-                .onChange(of: appState.logs.count) {
-                    if autoScroll, let lastId = entries.last?.id {
-                        withAnimation {
-                            proxy.scrollTo(lastId, anchor: .bottom)
-                        }
+                // Keyed on the newest line's id rather than `logs.count`, which
+                // stops changing once the buffer is full. Not animated: an
+                // animated scroll per log line keeps the display link running
+                // for as long as lines keep arriving.
+                .onChange(of: entries.last?.id) { _, lastId in
+                    if autoScroll, let lastId {
+                        proxy.scrollTo(lastId, anchor: .bottom)
                     }
                 }
             }
@@ -117,12 +121,13 @@ struct LogsView: View {
     }
 
     private var filteredLogEntries: [LogEntry] {
-        let lines: [String]
-        if filterText.isEmpty {
-            lines = appState.logs
-        } else {
-            lines = appState.logs.filter { $0.localizedCaseInsensitiveContains(filterText) }
+        let start = appState.logStartIndex
+        let filter = filterText
+        var entries: [LogEntry] = []
+        for (offset, line) in appState.logs.enumerated()
+        where filter.isEmpty || line.localizedCaseInsensitiveContains(filter) {
+            entries.append(LogEntry(id: start + offset, text: line))
         }
-        return lines.map { LogEntry(text: $0) }
+        return entries
     }
 }

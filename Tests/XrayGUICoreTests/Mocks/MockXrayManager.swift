@@ -13,6 +13,7 @@ final class MockXrayManager: XrayManaging {
     var restartCalls: [(tunnelId: String, configPath: String, socksPort: Int)] = []
     var stopAllCallCount: Int = 0
     var terminateAllSyncCallCount: Int = 0
+    var terminateOrphansCalls: [String] = []
     var testLatencyCalls: [ServerConfig] = []
 
     // MARK: - Configurable behavior
@@ -20,6 +21,7 @@ final class MockXrayManager: XrayManaging {
     var shouldThrowOnStart: Bool = false
     var shouldThrowOnStop: Bool = false
     var stubbedLatency: Int = 50
+    var stubbedOrphanCount: Int = 0
 
     // MARK: - State tracking
 
@@ -88,6 +90,11 @@ final class MockXrayManager: XrayManaging {
         terminateAllSyncCallCount += 1
         runningTunnelIds.removeAll()
         _startDates.removeAll()
+    }
+
+    func terminateOrphans(configPathPrefix: String) -> Int {
+        terminateOrphansCalls.append(configPathPrefix)
+        return stubbedOrphanCount
     }
 
     func testLatency(server: ServerConfig) async -> Int {
